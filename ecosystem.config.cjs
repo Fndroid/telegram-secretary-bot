@@ -1,7 +1,7 @@
 module.exports = {
   apps: [
     {
-      name: "grok-tg-reply-bot",
+      name: "telegram-secretary-bot",
       script: "src/bot.js",
       interpreter: "node",
       node_args: "--env-file=.env",

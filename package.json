@@ -1,15 +1,15 @@
 {
-  "name": "grok-build-tg-bot",
+  "name": "telegram-secretary-bot",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "start": "node --env-file=.env src/bot.js",
     "check": "node --check src/bot.js",
     "pm2:start": "pm2 start ecosystem.config.cjs",
-    "pm2:restart": "pm2 restart grok-tg-reply-bot --update-env",
-    "pm2:logs": "pm2 logs grok-tg-reply-bot",
-    "pm2:stop": "pm2 stop grok-tg-reply-bot"
+    "pm2:restart": "pm2 restart telegram-secretary-bot --update-env",
+    "pm2:logs": "pm2 logs telegram-secretary-bot",
+    "pm2:stop": "pm2 stop telegram-secretary-bot"
   },
   "engines": {
     "node": ">=20.6"
