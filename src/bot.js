@@ -53,6 +53,8 @@ const groupMentionEnabled = process.env.GROUP_MENTION_ENABLED !== "false";
 const groupMentionDebounceSeconds = Number(process.env.GROUP_MENTION_DEBOUNCE_SECONDS || 60);
 const groupTriggerPrefixes = parseList(process.env.GROUP_TRIGGER_PREFIXES || process.env.GROUP_MENTION_PREFIXES || "Fina");
 const groupTriggerLabel = groupTriggerPrefixes[0] || "Fina";
+const strictSenderIds = new Set(parseList(process.env.STRICT_SENDER_IDS || ""));
+const strictSenderUsernames = new Set(parseList(process.env.STRICT_SENDER_USERNAMES || "").map(normalizeUsername));
 const restrictBotUsageToOwner = process.env.RESTRICT_BOT_USAGE_TO_OWNER !== "false";
 let ownerTelegramUserId = process.env.OWNER_TELEGRAM_USER_ID || "";
 
@@ -84,10 +86,26 @@ process.on("SIGTERM", () => {
   process.exit(0);
 });
 
-await bootstrap();
+await bootstrapWithRetry();
 pruneChatMemory();
 pruneGroupMemory();
 await pollForever();
+
+async function bootstrapWithRetry() {
+  let attempt = 0;
+
+  while (true) {
+    try {
+      await bootstrap();
+      return;
+    } catch (error) {
+      attempt += 1;
+      const delayMs = Math.min(60000, 5000 * attempt);
+      console.error(`Bootstrap failed: ${error.message}. Retrying in ${delayMs}ms.`);
+      await sleep(delayMs);
+    }
+  }
+}
 
 async function bootstrap() {
   const me = await telegram("getMe");
@@ -375,42 +393,17 @@ async function handleGroupMentionMessage(message, text, options = {}) {
   console.log(`Group ${groupTriggerLabel} trigger received: chat=${message.chat.id}, group=${formatChatTitle(message)}, from=${formatSender(message)}`);
 
   if (hasPhoto(message)) {
-    await handleGroupTriggerDirectMessage(message, text || "[图片消息]", groupOptions);
+    await handlePhotoMessage(message, text, groupOptions);
     return;
   }
 
   if (!text && hasSticker(message)) {
-    await handleGroupTriggerDirectMessage(message, formatStickerText(message.sticker), groupOptions);
+    await enqueueSecretaryMessage(message, formatStickerText(message.sticker), groupOptions);
     return;
   }
 
   if (!text) return;
-  await handleGroupTriggerDirectMessage(message, text, groupOptions);
-}
-
-async function handleGroupTriggerDirectMessage(message, text, options = {}) {
-  const memoryKey = getMemoryKey(message);
-  const reportText = text || "[非文本消息]";
-  const decision = {
-    status: "pass",
-    need_owner_reply: true,
-    priority: "medium",
-    summary: reportText,
-    reason: `群聊中有人用 ${groupTriggerLabel} 前缀请求转告 ${ownerDisplayName}。`,
-    missing_info: "",
-    loop_risk: false,
-    owner_report: reportText,
-    reply_to_sender: `收到，我会转告 ${ownerDisplayName}。`,
-    email_subject_tag: groupTriggerLabel,
-    email_context: "",
-    skip_ai_email_summary: true,
-  };
-
-  remember(memoryKey, { role: "user", content: `${formatSender(message)}: ${reportText}` });
-  remember(memoryKey, { role: "assistant", content: `[${groupTriggerLabel} 已转告]` });
-
-  await sendMessage(message.chat.id, decision.reply_to_sender, { replyToMessageId: message.message_id });
-  await notifyOwnerByEmail(message, decision);
+  await enqueueSecretaryMessage(message, text, groupOptions);
 }
 
 async function handleOnlyEmojiMessage(message, text, options = {}) {
@@ -942,6 +935,7 @@ function buildPrompt(message, text, options = {}) {
     options.batchMessageCount && options.batchMessageCount > 1
       ? `\n是否是短时间聚合消息：是，共 ${options.batchMessageCount} 条`
       : "";
+  const strictMode = isStrictSender(message);
 
   return `请作为 ${ownerDisplayName} 的 Telegram ${secretaryDisplayName}，分析下面这条消息，并决定是否应该通过给 ${ownerDisplayName} 处理。${forwardedFrom}${replyContext}
 
@@ -949,6 +943,7 @@ function buildPrompt(message, text, options = {}) {
 ${options.isGroupMention ? `群聊：${formatChatTitle(message)}\n` : ""}聊天类型：${message.chat.type}
 是否是 Telegram Secretary Mode 代收消息：${options.isBusiness ? "是" : "否"}
 是否是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}的消息：${options.isGroupMention ? "是" : "否"}
+发送者是否在严格过滤名单：${strictMode ? "是" : "否"}
 当前是否已由 ${ownerDisplayName} 接管并暂停自动回复：${options.ownerPaused ? "是" : "否"}${batchContext}
 当前是否已配置通知我的方式：${ownerChatId ? "是" : "否"}
 消息内容：
@@ -972,8 +967,12 @@ ${text}
 - 如果最近上下文显示双方在重复确认、重复补充、重复“收到/会转交/请描述”等内容，loop_risk 设为 true。
 - loop_risk=true 时，status 必须是 ignore，不要建议继续回复。
 - pass：事情具体、与我有关、需要我亲自决定或回复。
-- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}：只有明确需要 ${ownerDisplayName} 关注、决策、回答、确认或处理时才 pass；玩梗、调侃、无上下文呼叫、机器人互怼、普通闲聊都 ignore。
-- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}，并且对方是在请求你联系、转告、提醒、通知、找 ${ownerDisplayName} 或让 ${ownerDisplayName} 查看某事，不要因为内容像广告/推广/营销就 ignore；这个群里的成员默认是 ${ownerDisplayName} 的朋友，按实际诉求判断是否 pass 或 need_more。
+- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}：像私聊一样判断是否值得打扰 ${ownerDisplayName}；只有明确需要 ${ownerDisplayName} 关注、决策、回答、确认或处理时才 pass；玩梗、调侃、无上下文呼叫、机器人互怼、普通闲聊都 ignore。
+- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}，并且内容疑似诈骗、钓鱼、违法违规、冒充身份、可疑链接、可疑二维码、广告引流、金钱交易风险或可能影响群成员安全，status 设为 pass，priority 设为 high 或 medium，并在 reason 里说明风险点。
+- 如果只是普通广告、推广、营销或无关群发，且没有安全风险、没有点名 ${ownerDisplayName}、也不需要 ${ownerDisplayName} 处理，status 设为 ignore。
+- 如果“发送者是否在严格过滤名单”为“是”：提高 pass 门槛。只有存在明确、具体、可执行、时间敏感、涉及安全风险、或必须 ${ownerDisplayName} 本人处理的信息时才 pass。
+- 如果严格过滤名单发送者只是让你叫 ${ownerDisplayName} 进群、闲聊、玩梗、调侃、问候、测试、重复呼叫、没有说明具体事情，status 必须是 ignore，不要用 need_more。
+- 如果严格过滤名单发送者的信息看起来可能有正事但缺少关键事实，才使用 need_more；不要因为“可能想找人”就 pass。
 - need_more：意图不清、缺少时间/金额/目标/背景/链接/具体问题，无法判断是否值得打扰我。
 - ignore：寒暄、广告、无明确请求、明显不需要我回复。
 - reply_to_sender 必须明确说明你是 ${ownerDisplayName} 的 ${secretaryDisplayName}，不要假装是真人。
@@ -983,12 +982,15 @@ ${text}
 }
 
 function buildImagePrompt(message, caption, options = {}) {
+  const strictMode = isStrictSender(message);
+
   return `请作为 ${ownerDisplayName} 的 Telegram ${secretaryDisplayName}，分析对方发来的图片，并判断 ${ownerDisplayName} 是否需要处理。
 
 发信人：${formatSender(message)}
 ${options.isGroupMention ? `群聊：${formatChatTitle(message)}\n` : ""}聊天类型：${message.chat.type}
 是否是 Telegram Secretary Mode 代收消息：${options.isBusiness ? "是" : "否"}
 是否是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}的消息：${options.isGroupMention ? "是" : "否"}
+发送者是否在严格过滤名单：${strictMode ? "是" : "否"}
 当前是否已由 ${ownerDisplayName} 接管并暂停自动回复：${options.ownerPaused ? "是" : "否"}
 当前是否已配置通知我的方式：${ownerChatId ? "是" : "否"}
 图片附言：${caption || "无"}
@@ -1008,8 +1010,11 @@ ${options.isGroupMention ? `群聊：${formatChatTitle(message)}\n` : ""}聊天�
 
 图片判断规则：
 - 如果图片明显是广告、推广海报、营销二维码、抽奖活动、无关截图、群发促销或垃圾信息，status 设为 ignore，priority 设为 low，除非附言里明确说明与 ${ownerDisplayName} 有关且需要他决策。
-- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}：只有图片或附言明确需要 ${ownerDisplayName} 关注、决策、回答或处理时才 pass；随手呼叫、玩梗、普通广告图都 ignore。
-- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}，并且图片附言或上下文是在请求你联系、转告、提醒、通知、找 ${ownerDisplayName} 或让 ${ownerDisplayName} 查看某事，不要因为图片看起来像广告/推广/营销就 ignore；这个群里的成员默认是 ${ownerDisplayName} 的朋友，按实际诉求判断是否 pass 或 need_more。
+- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}：像私聊一样判断是否值得打扰 ${ownerDisplayName}；只有图片或附言明确需要 ${ownerDisplayName} 关注、决策、回答或处理时才 pass；随手呼叫、玩梗、普通广告图都 ignore。
+- 如果是群聊里用 ${groupTriggerLabel} 前缀呼叫 ${secretaryDisplayName}，并且图片或附言疑似诈骗、钓鱼、违法违规、冒充身份、可疑链接、可疑二维码、广告引流、金钱交易风险或可能影响群成员安全，status 设为 pass，priority 设为 high 或 medium，并在 reason 里说明风险点。
+- 如果“发送者是否在严格过滤名单”为“是”：提高 pass 门槛。只有图片或附言明确包含具体事项、时间敏感信息、安全风险、交易风险、账号/合同/账单/错误截图，或必须 ${ownerDisplayName} 本人处理的信息时才 pass。
+- 如果严格过滤名单发送者只是发梗图、表情包、普通广告图、无附言截图、重复呼叫或没有说明诉求，status 必须是 ignore，不要用 need_more。
+- 如果严格过滤名单发送者的图片可能有正事但无法从图片可靠判断具体诉求，才使用 need_more。
 - 如果图片是账单、合同、报价、错误截图、会议/行程信息、身份/账号/业务相关证明、对方明确要求 ${ownerDisplayName} 查看或处理，status 设为 pass。
 - 如果图片内容看得懂但不知道对方想让 ${ownerDisplayName} 做什么，status 设为 need_more，请对方用文字说明诉求。
 - 如果图片模糊、文字太小、无法可靠识别，status 设为 need_more，请对方用文字描述图片内容和诉求。
@@ -1048,6 +1053,16 @@ function isDirectBotInteraction(message, text) {
 
 function isOwnerTelegramMessage(message) {
   return Boolean(message.from?.id && ownerTelegramUserId && String(message.from.id) === String(ownerTelegramUserId));
+}
+
+function isStrictSender(message) {
+  const senderId = message.from?.id ? String(message.from.id) : "";
+  const username = normalizeUsername(message.from?.username || "");
+  return Boolean((senderId && strictSenderIds.has(senderId)) || (username && strictSenderUsernames.has(username)));
+}
+
+function normalizeUsername(username) {
+  return String(username || "").replace(/^@/u, "").toLowerCase();
 }
 
 function isTelegramCommand(text) {

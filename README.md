@@ -49,7 +49,7 @@ pm2 save
   - `ignore`：寒暄、广告、无明确请求时，记录但不打扰你。
 - 图片消息：bot 会下载 Telegram 图片并交给 Gemini 识别，判断是否广告、是否需要你处理；明显广告/推广默认不打扰你。
 - 表情/贴纸：单独一个表情会直接请对方用文字补充；贴纸会按 emoji、贴纸包和上下文做轻量判断。
-- 群聊提醒：群里有人用 `GROUP_TRIGGER_PREFIXES` 配置的关键词开头发消息时，bot 会直接在群里确认已转告，并把原话邮件发给你；大小写不敏感，也可以用 bot 的 `@username` 开头触发。
+- 群聊提醒：群里有人用 `GROUP_TRIGGER_PREFIXES` 配置的关键词开头发消息时，bot 会像私聊一样调用 Gemini 判断是否需要你处理；`pass` 时会邮件通知你，`need_more` 会请对方补充，`ignore` 只在群里轻量回复不打扰你。大小写不敏感，也可以用 bot 的 `@username` 开头触发。
 - 群聊摘要：bot 会保存每个群最近 100 条消息；你在群里发 `/summary` 时，会总结你最后一条非命令发言之后的新消息。
 - 普通备用用法：如果还没有连接 Secretary Mode，也可以把别人发来的消息复制或转发给 bot，让它给出摘要、是否需要回复、优先级和建议回复。
 - 使用权限：默认只有 `OWNER_TELEGRAM_USER_ID` 对应的账号可以私聊 bot、执行命令或直接 `@bot`；群里其他人用配置的群聊前缀呼叫秘书仍会被记录判断。
@@ -96,12 +96,14 @@ pm2 save
 - `MESSAGE_BATCH_DEBOUNCE_SECONDS`：未接管时，同一对话连续文字消息聚合多久后再调用一次 Gemini，默认 `45`。
 - `OWNER_PAUSE_BATCH_DEBOUNCE_SECONDS`：你接管后，同一对话连续文字消息聚合多久后再判断是否邮件通知，默认 `180`。
 - `URGENT_KEYWORD_BYPASS_BATCH`：消息命中紧急关键词时是否跳过聚合等待并立即判断，默认 `true`。
-- `URGENT_KEYWORDS`：紧急关键词正则，默认包含“急、马上、电话、付款、会议、到楼下”等。
+- `URGENT_KEYWORDS`：紧急关键词正则，默认包含“急、马上、电话、付款、会议、到楼下、诈骗、钓鱼、违法、可疑”等。
 - `IMAGE_ANALYSIS_ENABLED`：是否启用 Gemini 图片识别，默认 `true`。
 - `IMAGE_MAX_BYTES`：单张图片下载后允许分析的最大字节数，默认 `7000000`。
 - `GROUP_MENTION_ENABLED`：是否监听群聊里的秘书呼叫消息，默认 `true`。
 - `GROUP_MENTION_DEBOUNCE_SECONDS`：同一群短时间秘书呼叫聚合多久后再判断，默认 `60`。
 - `GROUP_TRIGGER_PREFIXES`：群聊里触发秘书判断的消息前缀，逗号分隔，默认 `Fina`；大小写不敏感。消息以 bot 的 `@username` 开头也会触发。
+- `STRICT_SENDER_IDS`：需要更严格过滤的 Telegram user id，逗号分隔；命中后只有明确、具体、需要你处理的信息才会 `pass`。
+- `STRICT_SENDER_USERNAMES`：需要更严格过滤的 Telegram username，逗号分隔，不需要写 `@`。
 - `OWNER_TELEGRAM_USER_ID`：你的 Telegram 用户 ID；用于限制普通 bot 命令权限和判断你的发言。
 - `RESTRICT_BOT_USAGE_TO_OWNER`：是否只允许 `OWNER_TELEGRAM_USER_ID` 使用普通 bot 私聊、命令和直接 `@bot`，默认 `true`。
 - `EMAIL_NOTIFY_ENABLED`：设为 `true` 后，`pass` 判定会发送邮件通知；Gemini 超时、失败或无法解析判断时也会发送兜底通知。
